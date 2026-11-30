@@ -113,7 +113,7 @@ def fused_moe_mxfp4w8a(
     pack ``(xq [T, H] e4m3, xsf [T, H / 32] uint8 / UE8M0)`` taken as given; the records, the packing (``path``), the plan,
     the requantization spelling and ``w_round`` as for the MXFP8 op; ``swap``: the dispatcher's record spaces when the records
     are not given (None ranks both, True the swapped decode records only, False the grouped records only; placements)."""
-    from .api_fp4 import MXFP4W8A
+    from .pair_fp4 import MXFP4W8A
 
     if getattr(w, "pair", None) is not MXFP4W8A:
         raise TypeError(
