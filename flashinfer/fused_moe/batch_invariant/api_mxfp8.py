@@ -539,6 +539,11 @@ def grouped_gemm_mxfp8(
                 f"{name}: the dense packing's scale rows must cover the padded positions of the live rows "
                 f"(at least padded_rows_bound({n_live}, 1, {E}) = {padded_rows_bound(n_live, 1, E)} rows)"
             )
+        if n_live is not None and Tk < n_live + DENSE_TAIL:
+            raise ValueError(
+                f"{name}: the dense packing's rows must cover the live rows and the tail the last tiles' boxes read "
+                f"(at least n_live + DENSE_TAIL = {n_live + DENSE_TAIL} rows, got {Tk})"
+            )
     else:
         if sf_rows is not None and sf_rows != Tk:
             raise ValueError(

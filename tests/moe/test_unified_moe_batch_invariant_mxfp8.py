@@ -3437,8 +3437,8 @@ def test_grouped_gemm_refuses_scale_rows_below_the_padded_bound_before_any_launc
     reads the token rows' scales there, so the scale rows must cover the padded positions of the live rows (the host bound
     ``padded_rows_bound(n_live, 1, E)``), not the rows alone: the box form with ``n_live``, and the gather record (which
     takes ``n_live`` and whose ``src`` and output cover the slots) and the decode form (its output covers the slots) are
-    refused on the host with the bound named, before any record or kernel is consulted. Device-free: CPU tensors, the
-    instruction class given."""
+    refused on the host with the bound named, before any record or kernel is consulted; the dense packing's codes buffer
+    covers the live rows and the tail the last tiles' boxes read. Device-free: CPU tensors, the instruction class given."""
     from flashinfer.fused_moe.batch_invariant.api_mxfp8 import (
         DENSE_TAIL,
         MoEWeightsMXFP8,
@@ -3467,6 +3467,14 @@ def test_grouped_gemm_refuses_scale_rows_below_the_padded_bound_before_any_launc
             grouped_gemm_mxfp8(
                 a, sf, w, w_sf, cnt, cfg, W.chain1_quant, "mxfp8_k64",
                 dense_a=True, sf_rows=short, n_live=n_live,
+            )  # fmt: skip
+    # the rows themselves: the dense packing's codes cover the live rows and the tail the last tiles' boxes read
+    for cfg in (box, dense):
+        sf = torch.zeros(sf_numel(bound, K), dtype=torch.uint8)
+        with pytest.raises(ValueError, match="the tail"):
+            grouped_gemm_mxfp8(
+                a[: rows - 128], sf, w, w_sf, cnt, cfg, W.chain1_quant, "mxfp8_k64",
+                dense_a=True, sf_rows=bound, n_live=n_live,
             )  # fmt: skip
     gather = dataclasses.replace(box, gather_a=True)
     x = torch.zeros(4, K, dtype=torch.float8_e4m3fn)
