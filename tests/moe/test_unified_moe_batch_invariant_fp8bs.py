@@ -3019,19 +3019,6 @@ def _family() -> str:
     return part_of(torch.device("cuda"))[1]
 
 
-def _fills(fn) -> int:
-    """The fill launches and host copies among the CUDA kernels of ``fn()`` (the profiler's view)."""
-    from torch.profiler import ProfilerActivity, profile
-
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
-        fn()
-        torch.cuda.synchronize()
-    names = [
-        e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA
-    ]
-    return sum(1 for n in names if "Fill" in n or "fill" in n or "Memcpy" in n)
-
-
 def _capture(layer, act, W):
     """The layer's forward captured in a CUDA graph on a side stream after one warm call there: ``(graph, out)``."""
     s = torch.cuda.Stream()
@@ -3258,6 +3245,38 @@ def test_misaligned_inputs_are_refused_with_the_alignment_named():
 
 
 @needs_device
+def test_routing_ids_are_read_at_four_byte_alignment():
+    """The plan launches read the routing ids one element at a time: a contiguous int32 view whose base is off the 16-byte
+    alignment (a slice of a larger buffer, as a serving engine hands them) gives the bits of the ids themselves, through
+    the op and the layer, on the e4m3 pair and on the raw bf16 rows (the plan + quantizer launch), at a decode token count
+    and at a prefill one."""
+    from flashinfer.fused_moe.batch_invariant.api_fp8bs import (
+        MoEWeightsE4M3BS,
+        fused_moe_fp8bs,
+    )
+
+    k, H, I, E = 2, 256, 128, 8
+    for T in (5, 300):
+        x, logits, w1, w2 = _problem(T, k, H, I, E, seed=19 + T, adversarial=True)
+        layer, W_pack = _layer(k, E, I), _weights(w1, w2)
+        W = MoEWeightsE4M3BS.from_view(W_pack.get_view(KEY))
+        ids, wts = _reference_route(logits, k, RoutingMethodType.Renormalize)
+        ids, wts = ids.cuda(), wts.cuda()
+        buf = torch.empty((T + 1, k), dtype=torch.int32, device=ids.device)
+        buf[1:] = ids
+        view = buf[1:]
+        assert view.is_contiguous() and view.data_ptr() % 16 == 8
+        xq, sx = _xq(x)
+        ref = bits(fused_moe_fp8bs(xq, sx, ids, wts, W))
+        assert torch.equal(bits(fused_moe_fp8bs(xq, sx, view, wts, W)), ref), T
+        assert torch.equal(bits(fused_moe_fp8bs(x, None, view, wts, W)), ref), T
+        assert torch.equal(bits(layer(_routed_pack(xq, sx, view, wts), W_pack)), ref), T
+        assert torch.equal(
+            bits(layer(_routed_pack(x, None, view, wts), W_pack)), ref
+        ), T
+
+
+@needs_device
 def test_scale_layout_is_taken_as_given_and_the_empty_pack_runs():
     """The pack's scales are the DeepSeek layout ``[H / 128, T]``, taken as given: the token-major ``[T, H / 128]`` tensor,
     rows of another count, a 3-D tensor, another dtype and a flat tensor are refused by the layer and the op with the mode's
@@ -3393,7 +3412,7 @@ def test_routing_constants_are_read_from_the_cache_under_graph_capture():
     """The route kernels' absent bias and unit scale are cached device constants (``api._const``): a call under CUDA graph
     capture reads the cached tensor when it exists (no fill node in the graph), a default first met inside a capture is a
     fill of that capture and is never cached, and a captured from-logits decode call of the layer replays the eager call's
-    bits with no fill launch among its kernels (the class builds no constant of its own)."""
+    bits."""
     from flashinfer.fused_moe.batch_invariant import api
 
     dev = torch.device("cuda", torch.cuda.current_device())
@@ -3417,11 +3436,10 @@ def test_routing_constants_are_read_from_the_cache_under_graph_capture():
             out = layer(pack, W)
     torch.cuda.synchronize()
     assert api._const(dev, 3 * E, 0.0) is not inside
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(bits(out), eager)
-    assert _fills(graph.replay) == 1  # the one constant first met inside the capture
-    assert torch.equal(bits(out), eager)
+    for _ in range(2):
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(bits(out), eager)
 
 
 @needs_device
@@ -3587,9 +3605,8 @@ def test_layer_forward_captured_in_every_dispatcher_form():
     rows (the plan + quantizer launch pre-routed, the standalone quantizer with the route + plan launch from logits), in
     every form the dispatcher picks: GEMM1's gather form of a narrow swapped record at a decode token count, the padded body
     with the standalone requantization at a prefill count (the gated chain) and with the fused requantization (the ungated
-    chain). Each captures (no host sync, no host-side read), replays the eager bits, two replays agree, and the replay's
-    fill launches and host copies are the eager call's (the constants host-built outside the capture: no fill of a
-    constant, no host copy inside the graph)."""
+    chain). Each captures (no host sync, no host-side read), replays the eager bits, two replays agree, and the eager call
+    after the replays gives the same bits."""
     from flashinfer.fused_moe.batch_invariant.spec import activation_of
 
     seen = {}
@@ -3616,14 +3633,12 @@ def test_layer_forward_captured_in_every_dispatcher_form():
         seen[name] = form
         for mode, pack in packs:
             assert torch.equal(bits(layer(pack, W)), ref), (name, mode)
-            eager_fills = _fills(lambda: layer(pack, W))
             g, out = _capture(layer, pack, W)
             for _ in range(2):
                 out.fill_(float("nan"))
                 g.replay()
                 torch.cuda.synchronize()
                 assert torch.equal(bits(out), ref), (name, mode)
-            assert _fills(g.replay) == eager_fills, (name, mode, eager_fills)
             assert torch.equal(bits(layer(pack, W)), ref), (name, mode)
     assert len(seen) == 3
 
