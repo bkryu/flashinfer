@@ -89,7 +89,9 @@ RANGE_ROW_TOKENS = (
 # first key any row of the unit's row block sees, a lower bound of every row's visible keys (0: none known). The row body zeroes the
 # V rows below it (``blocks.mma.zero_v_outside``), as it zeroes those before the window start under the causal mode, which it
 # computes from the position (``blocks.mma.first_key``). key_ranges: the smallest of the first row's window start and the block's
-# range starts; key_set: the smallest first visible key of the block's tokens (``build_plan``'s ``key_first``; 0 without it)
+# range starts; key_set: the smallest first visible key of the block's tokens, the request's key count for a block without a
+# visible key (``build_plan``'s ``key_first``; 0 without it). A fixed launch has the same bound: its host plan holds 0 and the
+# device writes the field from the packed key bits, and starts the unit's walk at that key's tile (``engine.FixedLaunch.fill``)
 MASK_SUFFIX = {
     MASK_CAUSAL: "",
     MASK_NON_CAUSAL: "_nc",
@@ -584,7 +586,8 @@ def build_plan(
     key of the token, ``first > last`` for a token without one) the tiles from the block's smallest ``first`` to its largest
     ``last``; a block without a visible key walks one tile (its rows end with ``l = +0`` and store ``+0``). ``key_first`` (read
     with ``key_tiles``, in the same order): per token its first visible key (``kv_len`` for a token without one), which gives the
-    block's units their ``F_KEY_LO`` (its smallest over the block's tokens; 0 without it). ``window_left`` is not
+    block's units their ``F_KEY_LO`` (its smallest over the block's tokens, so ``kv_len`` for a block without a visible key; 0
+    without it). ``window_left`` is not
     read (the caller folds the window into the key sets); a request may have more query tokens than keys, and needs at least one
     key."""
     assert merge in ("auto", "fixup", "inkernel"), merge
@@ -654,7 +657,7 @@ def build_plan(
                     first = min(key_tiles[0][a : a + ntok])
                     last = max(key_tiles[1][a : a + ntok])
                     tile_lo, tile_hi = (first, last + 1) if last >= first else (0, 1)
-                    if last >= first and key_first is not None:
+                    if key_first is not None:
                         key_lo = min(key_first[a : a + ntok])
                 chunk_lo, chunk_hi = tile_lo // (C // T), -(-tile_hi // (C // T))
             for h in range(Hkv):
@@ -907,7 +910,7 @@ class ArrayPlan:
             table[:, F_KVPTR0] = kv_indptr[req] if vis_rows is None else vis_rows[req]
             table[:, F_NPAGES] = (
                 kv_indptr[req + 1] - kv_indptr[req] if vis_rows is None else 0
-            )  # F_KEY_LO under the key_set mode: build_array_plan's 0
+            )  # F_KEY_LO under the key_set mode: build_array_plan's 0 (the fixed launch writes the field on the device)
             return table
 
         desc = rewrite(self.desc_array)
@@ -1236,7 +1239,8 @@ def build_array_plan(
     desc[:, F_GROUP] = np.where(split_u, grp_t[tile], -1)
     # field 14: the request's page-table offset, or under the key_set mode the row of its row-visibility block (F_VIS); field 15:
     # the request's page count, or under the key_set mode the first visible key of the row block (F_KEY_LO), 0 here: this
-    # planner reads no summary of the sets (a fixed launch packs them on the device and reads nothing back)
+    # planner reads no summary of the sets, and the fixed launch that packs them on the device writes the field there
+    # (engine.FixedLaunch.fill)
     desc[:, F_KVPTR0] = (kv_indptr if vis_rows is None else vis_rows)[b_t[tile]]
     desc[:, F_NPAGES] = (
         kv_indptr[b_t[tile] + 1] - kv_indptr[b_t[tile]] if vis_rows is None else 0

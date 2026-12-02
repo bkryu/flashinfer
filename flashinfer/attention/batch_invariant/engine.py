@@ -35,7 +35,14 @@ from .plan import (
     ArrayPlan,
     COUNT_FIELDS,
     DESC_FIELDS,
+    F_CHUNK_HI,
+    F_CHUNK_LO,
+    F_KEY_LO,
+    F_KVLEN,
+    F_QTOK0,
     F_REQ,
+    F_TILE_HI,
+    F_TILE_LO,
     F_VIS,
     GRID_SEARCH_ARCHES,
     GROUP_FIELDS,
@@ -65,6 +72,7 @@ from .spec import (
     TILE_KEYS,
     mask_mode_of_causal,
     scale_log2,
+    tiles_per_chunk,
 )
 
 LSE_MODES = {"log2": 1, "ln": 2}  # the kernels' ``lse_mode`` (0: no LSE store)
@@ -555,7 +563,9 @@ class KeySets(RowVisibility):
     for a token without one) -- the summary the planner trims a row block's tile range with (``None``: every block walks its
     request's whole key range; the same bits either way). ``key_first``: per query token its first visible key (``kv_len`` for a
     token without one), the summary the planner gives a row block's units their ``plan.F_KEY_LO`` with: the V rows below it are
-    zeroed (``None``: 0, no row zeroed; the same bits either way when the pool holds finite values there)."""
+    zeroed (``None``: 0, no row zeroed; the same bits either way when the pool holds finite values there). A fixed launch,
+    which reads nothing of the sets back, takes the same bound and the same tile range on the device
+    (``prepare_key_words``, ``FixedLaunch.fill``)."""
 
     q_lens: List[int] = field(default_factory=list)
     kv_lens: List[int] = field(default_factory=list)
@@ -697,6 +707,9 @@ KEY_ROW_BYTES = 4 * KEY_TABLE_ROW  # bytes per table row of the key-set words
 # the top byte: byte i sits at bit 8 i, the constant's bit 56 - 7 j moves it to bit 8 i + 56 - 7 j, which is bit 56 + i for
 # j == i and, for every other pair, a distinct bit below 56 or past 63 -- so no two terms meet and nothing carries
 _KEY_BYTE_PACK = 0x0102040810204080
+NO_VISIBLE_KEY = (
+    2**31 - 1
+)  # the first visible key of a row block without one, in a fixed launch's device step
 
 
 def key_set_layout(q_lens, kv_lens) -> tuple:
@@ -718,6 +731,8 @@ def prepare_key_words(
     window_left: int = -1,
     scratch: Optional[torch.Tensor] = None,
     non_blocking: bool = True,
+    block_tokens: Optional[int] = None,
+    span_out: Optional[torch.Tensor] = None,
 ) -> tuple:
     """``pack_key_sets``' words of a flat ``custom_mask`` in the layout of ``key_set_layout``, packed on ``device`` into a
     scratch that no launch reads, with work that is queued and never read back: one strided copy per request into a zeroed
@@ -727,14 +742,24 @@ def prepare_key_words(
     value per element (``None`` for a batch without words), ready for one copy into the table a launch reads
     (``pack_key_words``). Everything that can fail -- the scratch allocation, the mask's transfer -- happens here, before
     that table is touched. The caller has checked the mask's element count against the lengths; a host mask is moved with
-    ``non_blocking`` (a page-locked host mask is then read when the copy runs, as with every non-blocking plan input)."""
+    ``non_blocking`` (a page-locked host mask is then read when the copy runs, as with every non-blocking plan input).
+    ``block_tokens`` (the query tokens of a row block): the third result is then the row blocks' key spans, an int64
+    tensor of two rows with one column per row block -- per request with query tokens, in order: the first key any of the
+    block's tokens sees (the smallest ``KeySets.key_first`` of its tokens; 0 for a block without one) and one past the last
+    tile holding a key any of them sees (the largest ``KeySets.tile_last`` plus one; 0 without one, which tells such a
+    block apart); reduced on ``device`` from the same key bytes and never read back (``None`` without ``block_tokens`` or
+    blocks). ``span_out`` (two int64 rows of at least that many columns on ``device``; a launch's own, which nothing reads
+    before its next fill): the spans are written there and it is the result. ``FixedLaunch.fill`` turns them into the eager
+    plan's ``plan.F_KEY_LO`` and tile range."""
     words, _, row_start, need_rows = key_set_layout(q_lens, kv_lens)
     n_bytes = KEY_ROW_BYTES * need_rows
     dev = torch.device(device)
     if scratch is None or scratch.numel() < 8 * n_bytes or scratch.device != dev:
         scratch = torch.empty(max(8 * n_bytes, 8), dtype=torch.uint8, device=dev)
     if n_bytes == 0:
-        return scratch, None
+        return scratch, None, None
+    # per request with query tokens: where its key bytes start, its rows and their width (no bytes without keys)
+    spans: List[tuple] = []
     bits = scratch[: 8 * n_bytes]
     bits.zero_()
     mask = custom_mask.reshape(-1)
@@ -747,6 +772,8 @@ def prepare_key_words(
         ql, kl = int(ql), int(kl)
         n = ql * kl
         if n == 0:
+            if block_tokens and ql:
+                spans.append((None, ql, 0))
             continue
         row_bits = KEY_WORD_BITS * int(words[b])
         start = 8 * KEY_ROW_BYTES * int(row_start[b])
@@ -756,11 +783,70 @@ def prepare_key_words(
         if window_left >= 0:
             pos = (kl - ql) + torch.arange(ql, device=dev)[:, None]
             dst.mul_(torch.arange(kl, device=dev)[None, :] >= pos - window_left)
+        if block_tokens:
+            spans.append((start, ql, row_bits))
+    block_span = None
+    if spans:
+        n_blocks = sum(-(-ql // block_tokens) for _, ql, _ in spans)
+        if span_out is None:
+            span_out = torch.empty(2, n_blocks, dtype=torch.int64, device=dev)
+        assert span_out.shape[1] >= n_blocks, (span_out.shape, n_blocks)
+        _block_key_spans(bits, spans, block_tokens, span_out)
+        block_span = span_out
     packed = bits.view(torch.int64)
     packed.mul_(_KEY_BYTE_PACK)
     packed.bitwise_right_shift_(56)
     packed.bitwise_and_(255)
-    return scratch, packed
+    return scratch, packed, block_span
+
+
+def _block_key_spans(
+    bits: torch.Tensor, spans: List[tuple], block_tokens: int, out: torch.Tensor
+) -> None:
+    """``prepare_key_words``' third result from the key bytes it has written, into the columns of ``out`` in the row blocks'
+    order: per row block the keys any of its rows sees (the padding keys of a row are zero), then the first of them and the
+    end of the last tile holding one. The reductions run per request -- or per run of requests of one shape whose bytes
+    follow each other and whose rows fill whole blocks, which is one matrix of row blocks."""
+    # one past each tile of the widest row
+    tile_ends = torch.arange(
+        1, 1 + max(s[2] for s in spans) // TILE_KEYS, device=bits.device
+    )
+    i = blk = 0
+    while i < len(spans):
+        start, ql, row_bits = spans[i]
+        whole = ql // block_tokens
+        if start is None:
+            # query tokens over no key
+            n_blk = -(-ql // block_tokens)
+            out[:, blk : blk + n_blk].zero_()
+            blk += n_blk
+            i += 1
+            continue
+        size = ql * row_bits
+        run = 1
+        if whole * block_tokens == ql:
+            while i + run < len(spans) and spans[i + run] == (
+                start + run * size,
+                ql,
+                row_bits,
+            ):
+                run += 1
+        end = start + run * whole * block_tokens * row_bits
+        cols = None
+        if whole:
+            cols = bits[start:end].view(run * whole, block_tokens, row_bits).amax(1)
+        if whole * block_tokens != ql:
+            last = bits[end : start + size].view(-1, row_bits).amax(0, keepdim=True)
+            cols = last if cols is None else torch.cat((cols, last))
+        n_blk = cols.shape[0]
+        # the first visible key (the first maximal byte; 0 for a block without one, which its end tells apart)
+        out[0, blk : blk + n_blk].copy_(cols.argmax(-1))
+        tiles = cols.view(n_blk, -1, TILE_KEYS).amax(-1)
+        torch.amax(
+            tiles * tile_ends[: tiles.shape[1]], -1, out=out[1, blk : blk + n_blk]
+        )
+        blk += n_blk
+        i += run
 
 
 def pack_key_words(
@@ -773,7 +859,7 @@ def pack_key_words(
 ) -> torch.Tensor:
     """``prepare_key_words`` and the copy of its words into ``out`` (uint8, at least ``64 * rows`` bytes, on the device the
     words are packed on); returns the scratch used."""
-    scratch, packed = prepare_key_words(
+    scratch, packed, _ = prepare_key_words(
         custom_mask, q_lens, kv_lens, out.device, window_left, scratch
     )
     if packed is not None:
@@ -962,6 +1048,12 @@ class FixedLaunch:
         self.key_words: Optional[torch.Tensor] = None
         self.key_rows_cap = 0
         self._key_scratch: Optional[torch.Tensor] = None
+        self._block_span: Optional[torch.Tensor] = None
+        self._complete: Optional[torch.cuda.CUDAGraph] = None
+        self._key_lo_scratch: Optional[torch.Tensor] = None
+        self._key_span_scratch: Optional[torch.Tensor] = None
+        self._key_none_scratch: Optional[torch.Tensor] = None
+        self._chunk_round: Optional[torch.Tensor] = None
         if key_buffer is not None:
             skip = -key_buffer.data_ptr() % KEY_ROW_BYTES
             rows = max(0, key_buffer.numel() - skip) // KEY_ROW_BYTES
@@ -970,6 +1062,42 @@ class FixedLaunch:
             self.key_words = key_buffer[skip : skip + rows * KEY_ROW_BYTES]
             self.key_table = self.key_words.view(torch.int32).view(rows, DESC_FIELDS)
             self.key_rows_cap = rows
+            # the unit rows' first visible keys and walks are completed on the device at every fill, from the row blocks'
+            # key spans (``prepare_key_words`` reduces a plan's into ``_block_span``; a row block has at least one unit
+            # row): six int64 and a flag per unit row, kept here so that a fill allocates nothing once the tables are
+            # being written
+            assert F_TILE_HI == F_TILE_LO + 1 and F_CHUNK_HI == F_CHUNK_LO + 1
+            self._block_span = torch.zeros(
+                2, self.desc.shape[0], dtype=torch.int64, device=device
+            )
+            self._key_lo_scratch = torch.empty(
+                4, self.desc.shape[0], dtype=torch.int64, device=device
+            )
+            self._key_span_scratch = torch.empty(
+                self.desc.shape[0], 2, dtype=torch.int64, device=device
+            )
+            self._key_none_scratch = torch.empty(
+                self.desc.shape[0], dtype=torch.bool, device=device
+            )
+            # a tile range to its chunk range: the floor of the first tile's chunk, the ceiling of the end's
+            self._chunk_round = torch.tensor(
+                [0, tiles_per_chunk(self.D) - 1], dtype=torch.int64, device=device
+            )
+            # the completion is one fixed sequence over the whole unit table (a null unit row stays null), so it is
+            # captured here, once, and a fill replays it: one launch on the host in place of the sequence's calls. A
+            # launch built while a stream captures keeps the calls
+            if device.type == "cuda" and not torch.cuda.is_current_stream_capturing():
+                with torch.cuda.device(device):
+                    self._complete_units(self.desc.shape[0])
+                    torch.cuda.synchronize()
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.stream(torch.cuda.Stream()):
+                        graph.capture_begin()
+                        try:
+                            self._complete_units(self.desc.shape[0])
+                        finally:
+                            graph.capture_end()
+                self._complete = graph
         self.groups = groups.view(self.group_cap, GROUP_FIELDS)
         self.fixup_groups = fixup_groups.view(-1, GROUP_FIELDS)
         self.fold_counters = torch.zeros(
@@ -1022,11 +1150,32 @@ class FixedLaunch:
             int(page),
         )
 
-    def fill(self, plan, non_blocking: bool = True) -> None:
+    def fill(
+        self,
+        plan,
+        non_blocking: bool = True,
+        q_lens: Optional[np.ndarray] = None,
+    ) -> None:
         """Write ``plan``'s tables (a ``plan.ArrayPlan``) over the fixed ones; beyond the plan's counts the device tables hold
         null units and groups. Under the paired placement the unit table is the pair table: real pairs when the batch has
         the units for it (the eager rule, ``Q2_MIN_UNITS_PER_SM``), else every unit alone in its pair, so the kernel is the
-        paired one for every plan."""
+        paired one for every plan.
+        ``q_lens`` (the key_set mode: the batch's, once ``prepare_key_words`` has reduced its row blocks' key spans into
+        ``_block_span`` -- their first visible keys and the ends of their last tiles holding a visible key). The host plan
+        reads nothing of the masks, so its units span every tile of their request and hold no bound; the device completes
+        them after the copy, by queued work on the unit rows alone (``_complete_units``; the staged row carries its row
+        block's index in ``F_KEY_LO``):
+        * ``F_KEY_LO`` becomes the eager plan's bound: the block's first visible key, the request's key count for a block
+          without one; under the paired placement the smaller of the pair's two, for both of its rows. A unit whose own
+          tiles all lie after the block's last visible key (a later chunk's unit of a split block, which the eager plan
+          does not build) holds none either, and takes the request's key count;
+        * the unit's walk becomes the eager plan's: from the tile of that key to the block's last tile holding a visible
+          key (``F_TILE_LO`` / ``F_TILE_HI``, and the chunk range with them; under the paired placement to the later end of
+          the pair's two). The tiles outside hold no visible key of any row of the unit -- null steps for every row, so
+          the bits are those of the whole walk -- and the launch neither loads nor zeroes them. A unit keeps at least one
+          tile of its own range, an empty partner stays empty, and the two rows of a pair walk one range.
+        The host reads nothing back and the plan's own arrays keep the whole ranges. The step is the launch's captured one
+        (``_complete``), replayed: one launch on the host."""
         assert (
             plan.num_units <= self.unit_cap
             and plan.num_groups <= self.group_cap
@@ -1073,6 +1222,16 @@ class FixedLaunch:
             # what the device copy must cover: the plan's entries and the entries of the last plan they do not overwrite
             extents.append(max(live, self._on_device[k]))
             self._on_device[k] = live
+        n_key = 0
+        if q_lens is not None and units.size:
+            assert self._block_span is not None
+            tpt = plan.tokens_per_tile
+            blocks = -(-np.asarray(q_lens, dtype=np.int64) // tpt)
+            staged = sections[0][: units.size].reshape(-1, DESC_FIELDS)
+            staged[:, F_KEY_LO] = (np.cumsum(blocks) - blocks)[
+                staged[:, F_REQ]
+            ] + staged[:, F_QTOK0] // tpt
+            n_key = staged.shape[0]
         with torch.cuda.device(self.table.device):
             # the counts and the descriptors are adjacent: one copy; the group tables only when they hold entries
             spans = (
@@ -1088,6 +1247,59 @@ class FixedLaunch:
             if ev is None:
                 ev = self._copied[i] = torch.cuda.Event()
             ev.record()
+            if n_key:
+                if (
+                    self._complete is not None
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    self._complete.replay()
+                else:
+                    self._complete_units(n_key)
+
+    def _complete_units(self, n: int) -> None:
+        """``fill``'s device step on the unit rows ``[0, n)``: every row takes its row block's key span from ``_block_span``
+        (the row holds the block's index in ``F_KEY_LO``) and becomes the eager plan's row. Queued work that allocates
+        nothing; a null unit row (all zero) stays null, so the step may run over the whole table, as its capture does."""
+        assert self._key_lo_scratch is not None and self._block_span is not None
+        assert self._key_span_scratch is not None
+        assert self._key_none_scratch is not None
+        index, value, last, other = self._key_lo_scratch[:, :n]
+        span = self._key_span_scratch[:n]
+        lo, hi = span[:, 0], span[:, 1]
+        none = self._key_none_scratch[:n]
+        rows = self.desc[:n]
+        index.copy_(rows[:, F_KEY_LO])
+        torch.index_select(self._block_span[0], 0, index, out=value)
+        torch.index_select(self._block_span[1], 0, index, out=last)
+        # a block without a visible key (its end is 0) has no first key: it takes no part in a pair's smaller bound
+        torch.eq(last, 0, out=none)
+        value.masked_fill_(none, NO_VISIBLE_KEY)
+        if self.config.q2:
+            pair = other[: n // 2].view(-1, 1)
+            torch.amin(value.view(-1, 2), 1, keepdim=True, out=pair)
+            value.view(-1, 2).copy_(pair.expand(-1, 2))
+            torch.amax(last.view(-1, 2), 1, keepdim=True, out=pair)
+            last.view(-1, 2).copy_(pair.expand(-1, 2))
+        # a unit whose own tiles lie after the block's last visible key sees none, like every unit of a block without
+        # one: it bounds every key of its request
+        torch.le(last, rows[:, F_TILE_LO], out=none)
+        torch.mul(rows[:, F_KVLEN], none, out=other)
+        torch.maximum(value, other, out=value)
+        torch.minimum(value, rows[:, F_KVLEN], out=value)
+        rows[:, F_KEY_LO].copy_(value)
+        # the first tile of the walk: the bound's, within the unit's own range (an empty range stays as it is)
+        torch.bitwise_right_shift(value, TILE_KEYS.bit_length() - 1, out=lo)
+        torch.sub(rows[:, F_TILE_HI], 1, out=other)
+        torch.minimum(lo, other, out=lo)
+        torch.maximum(lo, rows[:, F_TILE_LO], out=lo)
+        # its end: the block's last tile with a visible key, at least one tile and within the unit's own range
+        torch.add(lo, 1, out=other)
+        torch.maximum(last, other, out=hi)
+        torch.minimum(hi, rows[:, F_TILE_HI], out=hi)
+        rows[:, F_TILE_LO : F_TILE_HI + 1].copy_(span)
+        torch.add(span, self._chunk_round, out=span)
+        torch.div(span, tiles_per_chunk(self.D), rounding_mode="floor", out=span)
+        rows[:, F_CHUNK_LO : F_CHUNK_HI + 1].copy_(span)
 
 
 _UNUSED_OPERAND: Dict[torch.device, torch.Tensor] = {}
@@ -1208,8 +1420,10 @@ def plan_attention(
     ``fixed``: the plan is held to that launch's capacities and written into its tables (``FixedLaunch``; a request without keys
     gets no unit); ``workspace`` and ``sm_count`` are the launch's, and the plan runs with the launch's ``kv_indptr`` buffer.
     ``key_mask`` (with a ``fixed`` launch of the ``key_set`` mode): the batch's flat custom mask (``pack_key_sets``' input).
-    Its key bits are packed on its device into the launch's key table (``pack_key_words``) and every row block spans its
-    request's whole key range, so nothing of the mask is read back to the host; ``window_left`` is folded into the bits."""
+    Its key bits are packed on its device into the launch's key table (``pack_key_words``) and every row block of the host
+    plan spans its request's whole key range, so nothing of the mask is read back to the host; ``window_left`` is folded into
+    the bits. The launch gives every unit its row block's first visible key and the eager plan's tile range, on the
+    device (``FixedLaunch.fill``)."""
     if fixed is not None:
         batch = qo_indptr.numel() - 1
         q_lens = np.diff(qo_indptr.cpu().numpy().astype(np.int64, copy=False))
@@ -1296,9 +1510,9 @@ def plan_attention(
         # a replan is one transaction on what the captured launch reads: everything that can fail is done first, off to the
         # side -- the plan on the host, the key bits in a scratch --, and only then are the unit tables and the key bits
         # written, by plain copies; a plan that fails before that leaves the last plan's replay as it was
-        packed = None
+        packed = block_span = None
         if key_mask is not None:
-            fixed._key_scratch, packed = prepare_key_words(
+            fixed._key_scratch, packed, block_span = prepare_key_words(
                 key_mask,
                 q_lens.tolist(),
                 kv_lens.tolist(),
@@ -1306,8 +1520,10 @@ def plan_attention(
                 window_left,
                 fixed._key_scratch,
                 non_blocking,
+                fixed_plan.tokens_per_tile,
+                fixed._block_span,
             )
-        fixed.fill(fixed_plan, non_blocking)
+        fixed.fill(fixed_plan, non_blocking, q_lens if block_span is not None else None)
         if packed is not None:
             fixed.key_words[: packed.numel()].copy_(packed)
         fixed.last_plan = fixed_plan

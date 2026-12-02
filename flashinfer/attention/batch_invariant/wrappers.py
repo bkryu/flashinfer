@@ -64,10 +64,13 @@ blocks used in turn and waits for a block's last copy before rewriting it: three
 can wait on the host for the first one's copy -- a wait, never a stale read.) A replan is one transaction on what the captured
 launch reads: the plan and the key bits are prepared off to the side first, and a plan that fails leaves the last plan's replay
 as it was. The mask buffer may not share bytes with the wrapper's page-table buffers or workspace, nor with ``out`` / ``lse``.
-For the same reason the planner takes no summary of the mask: every row block spans its request's whole key range and a tile
-without a visible key of a row is that row's null step -- the eager plan's bits, with more null steps where an eager plan
-would have trimmed leading or trailing tiles (a mask with a window folded into it; not the verify mask, whose rows all see
-the prefix). The capacity is the buffer's size in that layout -- per request ``q_len`` rows of ``16 * ceil(kv_len / 128)``
+For the same reason the host planner takes no summary of the mask: its row blocks span their request's whole key range. The
+launch completes them on the device, from the same key bits and by queued work alone (``engine.FixedLaunch.fill``): every
+unit takes its row block's first visible key, zeroes the V rows before it as the eager plan does and walks the eager plan's
+tiles, from that key's to the last one holding a key its rows see, so a stale value before that key or in a tile after the
+last one reaches no row (a mask with a window folded into it; the verify mask, whose rows all see the prefix, starts at
+key 0). A tile without a visible key of a row is that row's null step, as in the eager plan. The capacity is the buffer's
+size in that layout -- per request ``q_len`` rows of ``16 * ceil(kv_len / 128)``
 bytes, rounded up to 64 bytes, from a 64-byte boundary of the buffer; beyond it ``plan()`` raises ``ValueError`` --, the
 buffer's content after a plan is that layout (not ``segment_packbits`` output) and ``mask_indptr_buf`` is accepted and not
 written. Wrappers may share one mask buffer as they may share a workspace: a replay must follow its own wrapper's plan.
